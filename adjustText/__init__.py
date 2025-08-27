@@ -157,6 +157,11 @@ def get_2d_coordinates(objs, ax):
 
 
 def get_shifts_texts(coords):
+    """
+    A revised function to calculate repulsion shifts based on direct overlap.
+    This version is simpler, more physically intuitive, and avoids the
+    complex logic that may have been causing the bias.
+    """
     N = coords.shape[0]
     xoverlaps = overlap_intervals(
         coords[:, 0], coords[:, 1], coords[:, 0], coords[:, 1]
@@ -166,15 +171,55 @@ def get_shifts_texts(coords):
         coords[:, 2], coords[:, 3], coords[:, 2], coords[:, 3]
     )
     yoverlaps = yoverlaps[yoverlaps[:, 0] != yoverlaps[:, 1]]
+    
     overlaps = yoverlaps[(yoverlaps[:, None] == xoverlaps).all(-1).any(-1)]
     if len(overlaps) == 0:
-        return np.zeros((coords.shape[0])), np.zeros((coords.shape[0]))
-    diff = coords[overlaps[:, 1]] - coords[overlaps[:, 0]]
-    xshifts = np.where(np.abs(diff[:, 0]) < np.abs(diff[:, 1]), diff[:, 0], diff[:, 1])
-    yshifts = np.where(np.abs(diff[:, 2]) < np.abs(diff[:, 3]), diff[:, 2], diff[:, 3])
-    xshifts = np.bincount(overlaps[:, 0], xshifts, minlength=N)
-    yshifts = np.bincount(overlaps[:, 0], yshifts, minlength=N)
+        return np.zeros(N), np.zeros(N)
+
+    # Indices for the overlapping pairs
+    i = overlaps[:, 0]
+    j = overlaps[:, 1]
+
+    # Calculate the scalar overlap amount for both X and Y
+    x_overlap_amount = np.minimum(coords[i, 1], coords[j, 1]) - np.maximum(
+        coords[i, 0], coords[j, 0]
+    )
+    y_overlap_amount = np.minimum(coords[i, 3], coords[j, 3]) - np.maximum(
+        coords[i, 2], coords[j, 2]
+    )
+
+    # To resolve overlap, we need to push things apart. The `apply_shifts` function
+    # SUBTRACTS the shifts we provide. So, to push a box in the positive direction,
+    # we need a negative shift value.
+
+    # Find the direction of push.
+    # If i is to the left of j, we want to push i left (negative) and j right (positive).
+    x_center_i = np.mean(coords[i, :2], axis=1)
+    x_center_j = np.mean(coords[j, :2], axis=1)
+    
+    # This is -1 if i is left of j, 1 if i is right of j
+    x_direction = np.sign(x_center_i - x_center_j)
+
+    # To push i left (negative move), we need a positive shift.
+    # The required shift is therefore in the OPPOSITE direction of (i-j).
+    # We will push each box by half the overlap amount.
+    x_repulsion = -x_direction * x_overlap_amount / 2
+    
+    # Accumulate the shifts for each text box from all its overlaps
+    xshifts = np.bincount(i, x_repulsion, minlength=N)
+    xshifts -= np.bincount(j, x_repulsion, minlength=N)
+
+    # Repeat for the Y direction
+    y_center_i = np.mean(coords[i, 2:], axis=1)
+    y_center_j = np.mean(coords[j, 2:], axis=1)
+    y_direction = np.sign(y_center_i - y_center_j)
+    y_repulsion = -y_direction * y_overlap_amount / 2
+    
+    yshifts = np.bincount(i, y_repulsion, minlength=N)
+    yshifts -= np.bincount(j, y_repulsion, minlength=N)
+    
     return xshifts, yshifts
+
 
 
 def get_shifts_extra(coords, extra_coords):
@@ -297,19 +342,37 @@ def explode(coords, static_coords, max_move, r=None):
         static_y = np.mean(static_coords[:, [2, 3]], axis=1)
         static_centers = np.vstack([static_x, static_y]).T
         points = np.vstack([points, static_centers])
+        
     tree = scipy.spatial.KDTree(points)
     pairs = tree.query_pairs(r, output_type="ndarray")
     pairs = pairs[pairs[:, 0] < N]
     pairs = pairs[pairs[:, 0] != pairs[:, 1]]
     diff = points[pairs[:, 0]] - points[pairs[:, 1]]
-    xshifts = np.clip(
-        np.bincount(pairs[:, 0], diff[:, 0], minlength=N), -max_move[0], max_move[0]
-    )
-    yshifts = np.clip(
-        np.bincount(pairs[:, 0], diff[:, 1], minlength=N), -max_move[1], max_move[1]
-    )
-    return xshifts, yshifts
 
+    # --- REVISED FIX STARTS HERE ---
+    
+    # Calculate the primary push for the first element in each pair (i)
+    # This correctly pushes texts away from other texts AND static objects.
+    xshifts = np.bincount(pairs[:, 0], diff[:, 0], minlength=N)
+    yshifts = np.bincount(pairs[:, 0], diff[:, 1], minlength=N)
+
+    # Calculate the reaction force for the second element (j).
+    # The resulting array might be larger than N.
+    reaction_xshifts = np.bincount(pairs[:, 1], diff[:, 0], minlength=N)
+    reaction_yshifts = np.bincount(pairs[:, 1], diff[:, 1], minlength=N)
+
+    # Symmetrize the forces: subtract the reaction force, but only for the text objects.
+    # We slice the reaction array to match the shape of xshifts.
+    xshifts -= reaction_xshifts[:N]
+    yshifts -= reaction_yshifts[:N]
+    
+    # Clip the final accumulated shifts
+    xshifts = np.clip(xshifts, -max_move[0], max_move[0])
+    yshifts = np.clip(yshifts, -max_move[1], max_move[1])
+
+    # --- REVISED FIX ENDS HERE ---
+
+    return xshifts, yshifts
 
 def iterate(
     coords,
@@ -324,7 +387,7 @@ def iterate(
     bbox_to_contain=False,
     only_move={"text": "xy", "static": "xy", "explode": "xy", "pull": "xy"},
 ):
-    coords = random_shifts(coords, only_move.get("explode", "xy"))
+    #coords = random_shifts(coords, only_move.get("explode", "xy"))
     text_shifts_x, text_shifts_y = get_shifts_texts(
         expand_coords(coords, expand[0], expand[1])
     )
@@ -608,6 +671,37 @@ def adjust_text(
     start_time = timer()
     coords = get_2d_coordinates(texts, ax)
 
+    # In adjust_text(), AFTER this line:
+    #     coords = get_2d_coordinates(texts, ax)
+    # ...and BEFORE this line:
+    #     if expand_axes:
+    
+    # --- START of BLOCK 1: Set up left/right constraints for volcano plot ---
+    
+    # Get the display coordinates of the axes view
+    ax_bbox_disp = ax.patch.get_extents()
+    
+    # Transform the data coordinate x=0 to display coordinates to find the y-axis
+    x_zero_disp = transform.transform((0, 0))[0]
+    
+    # Define two bounding boxes in display coordinates: one for the left of the
+    # y-axis and one for the right.
+    left_bbox_disp = (ax_bbox_disp.xmin, x_zero_disp, ax_bbox_disp.ymin, ax_bbox_disp.ymax)
+    right_bbox_disp = (x_zero_disp, ax_bbox_disp.xmax, ax_bbox_disp.ymin, ax_bbox_disp.ymax)
+    
+    # Determine which texts belong to the left side based on their original data coordinates
+    original_coords_arr = np.array([text.get_unitless_position() for text in texts])
+    is_left = original_coords_arr[:, 0] < 0
+    
+    # Also modify the `ensure_inside_axes` logic to use the full axes bbox
+    if ensure_inside_axes:
+        # This bbox is used by the iterate function to keep text inside the plot area
+        bbox_to_contain = ax_bbox_disp.xmin, ax_bbox_disp.xmax, ax_bbox_disp.ymin, ax_bbox_disp.ymax
+    else:
+        bbox_to_contain = False
+    
+    # --- END of BLOCK 1 ---
+
     if expand_axes:
         expand_axes_to_fit(coords, ax, transform)
         force_draw(ax)
@@ -699,6 +793,8 @@ def adjust_text(
             coords, -explode_x * force_explode[0], -explode_y * force_explode[1]
         )
 
+    coords = random_shifts(coords, only_move.get("explode", "xy"))
+    
     error = np.inf
 
     # i_0 = 100
@@ -710,11 +806,11 @@ def adjust_text(
     # expands = list(zip(np.linspace(expand_start[0], expand_end[0], expand_steps),
     #                 np.linspace(expand_start[1], expand_end[1], expand_steps)))
 
-    if ensure_inside_axes:
-        ax_bbox = ax.patch.get_extents()
-        ax_bbox = ax_bbox.xmin, ax_bbox.xmax, ax_bbox.ymin, ax_bbox.ymax
-    else:
-        ax_bbox = False
+    # if ensure_inside_axes:
+    #     ax_bbox = ax.patch.get_extents()
+    #     ax_bbox = ax_bbox.xmin, ax_bbox.xmax, ax_bbox.ymin, ax_bbox.ymax
+    # else:
+    #     ax_bbox = False
 
     step = 0
     while error > 0:
@@ -730,9 +826,21 @@ def adjust_text(
             pull_threshold=pull_threshold,
             expand=expand,
             max_move=max_move,
-            bbox_to_contain=ax_bbox,
+            bbox_to_contain=bbox_to_contain,
             only_move=only_move,
         )
+
+        # --- START of BLOCK 2: Apply left/right constraints ---
+
+        # After each iteration, force the labels back to their correct side of the plot
+        # This prevents labels from crossing over the y-axis.
+        if np.any(is_left):
+            coords[is_left] = force_into_bbox(coords[is_left], left_bbox_disp)
+        if np.any(~is_left):
+            coords[~is_left] = force_into_bbox(coords[~is_left], right_bbox_disp)
+        
+        # --- END of BLOCK 2 ---
+        
         if prevent_crossings:
             coords = remove_crossings(coords, target_xy_disp_coord, step)
 

@@ -1,3 +1,5 @@
+from __future__ import division, annotations
+__version__ = "1.3.0"
 # Code copied from bioframe.core.arrops
 import numpy as np
 
